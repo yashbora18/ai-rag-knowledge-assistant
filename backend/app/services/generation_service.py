@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -13,10 +14,89 @@ MODEL_NAME = os.getenv(
     "gemini-3.8-flash",
 )
 
-GEMINI_API_URL = (
-    "https://generativelanguage.googleapis.com/"
-    f"v1beta/models/{MODEL_NAME}:generateContent"
-)
+# Tried in order if the main model is busy or unavailable.
+FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "GEMINI_FALLBACK_MODELS",
+        "gemini-2.5-flash,gemini-2.5-flash-lite",
+    ).split(",")
+    if m.strip()
+]
+
+RETRYABLE_CODES = {429, 500, 502, 503, 504}
+
+
+# ---------------------------------------------------------
+# Low-level Gemini call
+# ---------------------------------------------------------
+
+def _call_model(model: str, payload: dict, api_key: str) -> dict:
+    url = (
+        "https://generativelanguage.googleapis.com/"
+        f"v1beta/models/{model}:generateContent"
+    )
+
+    request = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+
+    with urlopen(request, timeout=45) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+# ---------------------------------------------------------
+# Retry + fallback across models
+# ---------------------------------------------------------
+
+def _generate_with_retry(payload: dict, api_key: str) -> dict:
+    models = [MODEL_NAME] + [
+        m for m in FALLBACK_MODELS if m != MODEL_NAME
+    ]
+    last_error = "unknown error"
+
+    for model in models:
+        for attempt in range(2):
+            try:
+                return _call_model(model, payload, api_key)
+
+            except HTTPError as error:
+                try:
+                    body = error.read().decode(
+                        "utf-8", errors="replace"
+                    )
+                except Exception:
+                    body = ""
+
+                last_error = (
+                    f"HTTP {error.code} on {model}: {body[:300]}"
+                )
+
+                if error.code in RETRYABLE_CODES:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue  # retry same model
+
+                break  # 400/404 etc: go to next model
+
+            except (URLError, TimeoutError) as error:
+                last_error = f"Network error on {model}: {error}"
+                time.sleep(1.5 * (attempt + 1))
+                continue
+
+            except json.JSONDecodeError:
+                last_error = f"Invalid response from {model}"
+                break
+
+    raise RuntimeError(
+        "Gemini request failed after retries. "
+        f"Last error: {last_error}"
+    )
 
 
 # ---------------------------------------------------------
@@ -134,7 +214,7 @@ ANSWER:
 """.strip()
 
     # -----------------------------------------------------
-    # Gemini request
+    # Gemini request payload
     # -----------------------------------------------------
 
     payload = {
@@ -154,67 +234,11 @@ ANSWER:
         },
     }
 
-    request = Request(
-        GEMINI_API_URL,
-        data=json.dumps(
-            payload
-        ).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-        },
-        method="POST",
-    )
-
     # -----------------------------------------------------
-    # Call Gemini
+    # Call Gemini (with retry and fallback models)
     # -----------------------------------------------------
 
-    try:
-        with urlopen(
-            request,
-            timeout=120,
-        ) as response:
-
-            response_data = json.loads(
-                response.read().decode(
-                    "utf-8"
-                )
-            )
-
-    except HTTPError as error:
-
-        try:
-            error_body = error.read().decode(
-                "utf-8",
-                errors="replace",
-            )
-        except Exception:
-            error_body = ""
-
-        raise RuntimeError(
-            "Gemini request failed with HTTP "
-            f"{error.code}: {error_body[:1000]}"
-        ) from error
-
-    except URLError as error:
-
-        raise RuntimeError(
-            "Could not connect to the Gemini API. "
-            "Please check the backend network connection."
-        ) from error
-
-    except TimeoutError as error:
-
-        raise RuntimeError(
-            "Gemini API request timed out."
-        ) from error
-
-    except json.JSONDecodeError as error:
-
-        raise RuntimeError(
-            "Gemini returned an invalid response."
-        ) from error
+    response_data = _generate_with_retry(payload, api_key)
 
     # -----------------------------------------------------
     # Extract Gemini response
