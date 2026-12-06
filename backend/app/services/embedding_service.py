@@ -72,9 +72,12 @@ def generate_document_embedding(text: str) -> list[float]:
 
     return embedding_list
 
-def generate_document_embeddings(texts: list[str]) -> list[list[float]]:
+def generate_document_embeddings(
+    texts: list[str],
+    batch_size: int = 32,
+) -> list[list[float]]:
     """
     Generate embeddings for many chunks.
-    Used when a document is uploaded.
+    batch_size is accepted for compatibility with the caller.
     """
     return [generate_document_embedding(text) for text in texts]
