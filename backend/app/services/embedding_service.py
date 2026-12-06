@@ -71,3 +71,10 @@ def generate_document_embedding(text: str) -> list[float]:
         )
 
     return embedding_list
+
+def generate_document_embeddings(texts: list[str]) -> list[list[float]]:
+    """
+    Generate embeddings for many chunks.
+    Used when a document is uploaded.
+    """
+    return [generate_document_embedding(text) for text in texts]
